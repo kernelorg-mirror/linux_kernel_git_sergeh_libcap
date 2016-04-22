@@ -210,7 +210,7 @@ static void _pam_log(int err, const char *format, ...)
 
 static void parse_args(int argc, const char **argv, struct pam_cap_s *pcs)
 {
-    int ctrl=0;
+    int ctrl;
 
     /* step through arguments */
     for (ctrl=0; argc-- > 0; ++argv) {
