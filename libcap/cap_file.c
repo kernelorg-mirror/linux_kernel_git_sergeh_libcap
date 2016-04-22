@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <linux/xattr.h>
+#include <fcntl.h>
 
 /*
  * We hardcode the prototypes for the Linux system calls here since
@@ -36,6 +37,73 @@ extern int fremovexattr(int, const char *);
 #else
 #define FIXUP_32BITS(x) (x)
 #endif
+
+/* defines for nscapability - fscaps in a user namespace */
+#define XATTR_NS_NAME_CAPS "security.nscapability"
+#define VFS_NSCAP_FLAGS_EFFECTIVE (1 << 8)
+
+static int in_nonroot_userns(void)
+{
+	int retval = 0, ret, fd = open("/proc/self/uid_map", O_RDONLY);
+	unsigned int min, max, range;
+	char buf[200];
+
+	if (fd < 0)
+		return 0;
+	ret = read(fd, buf, 200);
+	if (ret < 0)
+		goto out;
+	ret = sscanf(buf, "%u %u %u\n", &min, &max, &range);
+	if (ret != 3)
+		goto out;
+	retval = 1;
+	if (min == 0 && max == 0 && range == 4294967295)
+		retval = 0;
+
+out:
+	close(fd);
+	return retval;
+}
+
+static cap_t _ns_fcaps_load(struct vfs_cap_data *rawvfscap, cap_t result,
+			 int bytes)
+{
+    __u32 magic_etc;
+    unsigned tocopy, i;
+
+    magic_etc = FIXUP_32BITS(rawvfscap->magic_etc);
+    tocopy = VFS_CAP_U32_2;
+    bytes -= XATTR_CAPS_SZ_2;
+
+    /*
+     * Verify that we loaded exactly the right number of bytes
+     */
+    if (bytes != 0) {
+	cap_free(result);
+	result = NULL;
+	return result;
+    }
+
+    for (i=0; i < tocopy; i++) {
+	result->u[i].flat[CAP_INHERITABLE]
+	    = FIXUP_32BITS(rawvfscap->data[i].inheritable);
+	result->u[i].flat[CAP_PERMITTED]
+	    = FIXUP_32BITS(rawvfscap->data[i].permitted);
+	if (magic_etc & VFS_NSCAP_FLAGS_EFFECTIVE) {
+	    result->u[i].flat[CAP_EFFECTIVE]
+		= result->u[i].flat[CAP_INHERITABLE]
+		| result->u[i].flat[CAP_PERMITTED];
+	}
+    }
+    while (i < __CAP_BLKS) {
+	result->u[i].flat[CAP_INHERITABLE]
+	    = result->u[i].flat[CAP_PERMITTED]
+	    = result->u[i].flat[CAP_EFFECTIVE] = 0;
+	i++;
+    }
+
+    return result;
+}
 
 static cap_t _fcaps_load(struct vfs_cap_data *rawvfscap, cap_t result,
 			 int bytes)
@@ -93,6 +161,63 @@ static cap_t _fcaps_load(struct vfs_cap_data *rawvfscap, cap_t result,
     }
 
     return result;
+}
+
+static int _ns_fcaps_save(struct vfs_cap_data *rawvfscap, cap_t cap_d,
+		       int *bytes_p)
+{
+    __u32 eff_not_zero, magic;
+    unsigned tocopy, i;
+
+    if (!good_cap_t(cap_d)) {
+	errno = EINVAL;
+	return -1;
+    }
+
+    magic = 1;
+    tocopy = VFS_CAP_U32_2;
+    *bytes_p = XATTR_CAPS_SZ_2;
+
+    _cap_debug("setting named file capabilities");
+
+    for (eff_not_zero = 0, i = 0; i < tocopy; i++) {
+	eff_not_zero |= cap_d->u[i].flat[CAP_EFFECTIVE];
+    }
+    while (i < __CAP_BLKS) {
+	if ((cap_d->u[i].flat[CAP_EFFECTIVE]
+	     || cap_d->u[i].flat[CAP_INHERITABLE]
+	     || cap_d->u[i].flat[CAP_PERMITTED])) {
+	    /*
+	     * System does not support these capabilities
+	     */
+	    errno = EINVAL;
+	    return -1;
+	}
+	i++;
+    }
+
+    for (i=0; i < tocopy; i++) {
+	rawvfscap->data[i].permitted
+	    = FIXUP_32BITS(cap_d->u[i].flat[CAP_PERMITTED]);
+	rawvfscap->data[i].inheritable
+	    = FIXUP_32BITS(cap_d->u[i].flat[CAP_INHERITABLE]);
+
+	if (eff_not_zero
+	    && ((~(cap_d->u[i].flat[CAP_EFFECTIVE]))
+		& (cap_d->u[i].flat[CAP_PERMITTED]
+		   | cap_d->u[i].flat[CAP_INHERITABLE]))) {
+	    errno = EINVAL;
+	    return -1;
+	}
+    }
+
+    if (eff_not_zero == 0) {
+	rawvfscap->magic_etc = FIXUP_32BITS(magic);
+    } else {
+	rawvfscap->magic_etc = FIXUP_32BITS(magic|VFS_NSCAP_FLAGS_EFFECTIVE);
+    }
+
+    return 0;      /* success */
 }
 
 static int _fcaps_save(struct vfs_cap_data *rawvfscap, cap_t cap_d,
@@ -178,6 +303,58 @@ static int _fcaps_save(struct vfs_cap_data *rawvfscap, cap_t cap_d,
     return 0;      /* success */
 }
 
+static cap_t do_getfd_nscap(int fildes)
+{
+    cap_t result;
+
+    /* allocate a new capability set */
+    result = cap_init();
+    if (result) {
+	struct vfs_cap_data rawvfscap;
+	int sizeofcaps;
+
+	_cap_debug("getting fildes capabilities");
+
+	/* fill the capability sets via a system call */
+	sizeofcaps = fgetxattr(fildes, XATTR_NS_NAME_CAPS,
+			       &rawvfscap, sizeof(rawvfscap));
+	if (sizeofcaps < ssizeof(rawvfscap.magic_etc)) {
+	    cap_free(result);
+	    result = NULL;
+	} else {
+	    result = _ns_fcaps_load(&rawvfscap, result, sizeofcaps);
+	}
+    }
+
+    return result;
+}
+
+static cap_t do_getfile_nscap(const char *filename)
+{
+    cap_t result;
+
+    /* allocate a new capability set */
+    result = cap_init();
+    if (result) {
+	struct vfs_cap_data rawvfscap;
+	int sizeofcaps;
+
+	_cap_debug("getting filename capabilities");
+
+	/* fill the capability sets via a system call */
+	sizeofcaps = getxattr(filename, XATTR_NS_NAME_CAPS,
+			      &rawvfscap, sizeof(rawvfscap));
+	if (sizeofcaps < ssizeof(rawvfscap.magic_etc)) {
+	    cap_free(result);
+	    result = NULL;
+	} else {
+	    result = _ns_fcaps_load(&rawvfscap, result, sizeofcaps);
+	}
+    }
+
+    return result;
+}
+
 /*
  * Get the capabilities of an open file, as specified by its file
  * descriptor.
@@ -186,6 +363,9 @@ static int _fcaps_save(struct vfs_cap_data *rawvfscap, cap_t cap_d,
 cap_t cap_get_fd(int fildes)
 {
     cap_t result;
+
+    if (in_nonroot_userns())
+	    return do_getfd_nscap(fildes);
 
     /* allocate a new capability set */
     result = cap_init();
@@ -217,6 +397,9 @@ cap_t cap_get_file(const char *filename)
 {
     cap_t result;
 
+    if (in_nonroot_userns())
+	    return do_getfile_nscap(filename);
+
     /* allocate a new capability set */
     result = cap_init();
     if (result) {
@@ -239,6 +422,39 @@ cap_t cap_get_file(const char *filename)
     return result;
 }
 
+static int do_fd_nscap(int fildes, cap_t cap_d)
+{
+    struct vfs_cap_data rawvfscap;
+    int sizeofcaps;
+
+    if (cap_d == NULL) {
+	_cap_debug("deleting fildes capabilities");
+	return fremovexattr(fildes, XATTR_NS_NAME_CAPS);
+    } else if (_ns_fcaps_save(&rawvfscap, cap_d, &sizeofcaps) != 0) {
+	return -1;
+    }
+
+    _cap_debug("setting fildes capabilities");
+
+    return fsetxattr(fildes, XATTR_NS_NAME_CAPS, &rawvfscap, sizeofcaps, 0);
+}
+
+static int do_file_nscap(const char *filename, cap_t cap_d)
+{
+    struct vfs_cap_data rawvfscap;
+    int sizeofcaps;
+
+    if (cap_d == NULL) {
+	_cap_debug("removing filename capabilities");
+	return removexattr(filename, XATTR_NS_NAME_CAPS);
+    } else if (_ns_fcaps_save(&rawvfscap, cap_d, &sizeofcaps) != 0) {
+	return -1;
+    }
+
+    _cap_debug("setting filename capabilities");
+    return setxattr(filename, XATTR_NS_NAME_CAPS, &rawvfscap, sizeofcaps, 0);
+}
+
 /*
  * Set the capabilities of an open file, as specified by its file
  * descriptor.
@@ -258,6 +474,10 @@ int cap_set_fd(int fildes, cap_t cap_d)
 	_cap_debug("file descriptor %d for non-regular file", fildes);
 	errno = EINVAL;
 	return -1;
+    }
+
+    if (in_nonroot_userns()) {
+	return do_fd_nscap(fildes, cap_d);
     }
 
     if (cap_d == NULL) {
@@ -290,6 +510,10 @@ int cap_set_file(const char *filename, cap_t cap_d)
 	_cap_debug("file [%s] is not a regular file", filename);
 	errno = EINVAL;
 	return -1;
+    }
+
+    if (in_nonroot_userns()) {
+	return do_file_nscap(filename, cap_d);
     }
 
     if (cap_d == NULL) {
